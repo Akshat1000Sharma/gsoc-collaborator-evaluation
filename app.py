@@ -8,6 +8,7 @@ Run with:
 """
 
 import os
+import re
 import json
 import datetime
 import streamlit as st
@@ -17,7 +18,7 @@ import pandas as pd
 from pathlib import Path
 from dotenv import load_dotenv
 
-from data_loader import fetch_data, extract_station_data
+from data_loader import fetch_data, extract_station_data, fetch_observed_data
 from rag_pipeline import build_context, generate_response
 
 load_dotenv()
@@ -59,6 +60,82 @@ def append_message(username: str, role: str, content: str) -> None:
     save_history(username, history)
 
 
+def parse_query_params(text: str) -> dict:
+    """
+    Extract a date (YYYYMMDD) and station ID from free-text user input.
+    Supports formats: YYYY-MM-DD, MM/DD/YYYY, YYYYMMDD,
+    "January 25, 2026", "Jan 25 2026", "25 Jan 2026", etc.
+    Station: 7-digit number or the token after the word 'station'.
+    """
+    result: dict = {"date": None, "station": None}
+
+    # --- date extraction (first match wins) ---
+    # YYYY-MM-DD
+    m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
+    if m:
+        try:
+            result["date"] = datetime.datetime.strptime(m.group(1), "%Y-%m-%d").strftime("%Y%m%d")
+        except ValueError:
+            pass
+
+    # MM/DD/YYYY
+    if not result["date"]:
+        m = re.search(r"\b(\d{1,2}/\d{1,2}/\d{4})\b", text)
+        if m:
+            try:
+                result["date"] = datetime.datetime.strptime(m.group(1), "%m/%d/%Y").strftime("%Y%m%d")
+            except ValueError:
+                pass
+
+    # YYYYMMDD (bare 8-digit starting with 20)
+    if not result["date"]:
+        m = re.search(r"\b(20\d{6})\b", text)
+        if m:
+            try:
+                result["date"] = datetime.datetime.strptime(m.group(1), "%Y%m%d").strftime("%Y%m%d")
+            except ValueError:
+                pass
+
+    # Month DD, YYYY  /  Month DD YYYY
+    _MONTHS = (
+        r"(?:January|February|March|April|May|June|July|August|September|"
+        r"October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+    )
+    if not result["date"]:
+        m = re.search(rf"({_MONTHS})\s+(\d{{1,2}}),?\s+(\d{{4}})", text, re.IGNORECASE)
+        if m:
+            raw = f"{m.group(1)} {m.group(2)} {m.group(3)}"
+            for fmt in ("%B %d %Y", "%b %d %Y"):
+                try:
+                    result["date"] = datetime.datetime.strptime(raw, fmt).strftime("%Y%m%d")
+                    break
+                except ValueError:
+                    continue
+
+    # DD Month YYYY
+    if not result["date"]:
+        m = re.search(rf"(\d{{1,2}})\s+({_MONTHS}),?\s+(\d{{4}})", text, re.IGNORECASE)
+        if m:
+            raw = f"{m.group(2)} {m.group(1)} {m.group(3)}"
+            for fmt in ("%B %d %Y", "%b %d %Y"):
+                try:
+                    result["date"] = datetime.datetime.strptime(raw, fmt).strftime("%Y%m%d")
+                    break
+                except ValueError:
+                    continue
+
+    # --- station extraction ---
+    m = re.search(r"station\s+(\w+)", text, re.IGNORECASE)
+    if m:
+        result["station"] = m.group(1)
+    else:
+        m = re.search(r"\b(\d{7})\b", text)
+        if m:
+            result["station"] = m.group(1)
+
+    return result
+
+
 # Visualization function
 def plot_station_data(df: pd.DataFrame, station: str, date_str: str) -> plt.Figure:
     """Render a clean line chart of hourly water levels."""
@@ -80,7 +157,7 @@ def plot_station_data(df: pd.DataFrame, station: str, date_str: str) -> plt.Figu
     )
     ax.set_xlabel("Hour (UTC)", fontsize=9)
     ax.set_ylabel("Water Level (m)", fontsize=9)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%H"))
     ax.xaxis.set_major_locator(mdates.HourLocator(interval=3))
     plt.xticks(rotation=30, fontsize=8)
     plt.yticks(fontsize=8)
@@ -243,6 +320,8 @@ if "fetched_data" not in st.session_state:
     st.session_state.fetched_data = None
 if "station_df" not in st.session_state:
     st.session_state.station_df = None
+if "observed_df" not in st.session_state:
+    st.session_state.observed_df = None
 if "last_station" not in st.session_state:
     st.session_state.last_station = None
 
@@ -259,11 +338,13 @@ if fetch_btn:
     if not station_name.strip():
         st.warning("Please enter a station name or ID in the sidebar.")
     else:
-        with st.spinner(f"Fetching NOAA S3 data for {selected_date} …"):
+        with st.spinner(f"Fetching NOAA data for station {station_name.strip()} on {selected_date} …"):
             fetched = fetch_data(date_str)
             df = extract_station_data(station_name.strip(), fetched)
+            obs_df = fetch_observed_data(station_name.strip(), date_str)
             st.session_state.fetched_data = fetched
             st.session_state.station_df = df
+            st.session_state.observed_df = obs_df
             st.session_state.last_station = station_name.strip()
 
         if fetched["data_available"]:
@@ -274,6 +355,10 @@ if fetch_btn:
             st.info(
                 "ℹ️ No files found on S3 for this date — showing realistic mock data."
             )
+        if obs_df is not None:
+            st.success(f"✅ Fetched {len(obs_df)} observed readings from NOAA CO-OPS.")
+        else:
+            st.info("ℹ️ No observed data available from NOAA CO-OPS for this station/date.")
 
 # Show chart if data loaded
 if st.session_state.station_df is not None:
@@ -320,18 +405,40 @@ if user_input:
     st.session_state.messages.append({"role": "user", "content": user_input})
     append_message(username, "user", user_input)
 
-    # Guard: data must be loaded first
+    active_station = st.session_state.last_station
+    active_date_str = date_str
+
+    # Auto-fetch when no data is loaded but the message contains a date
+    if st.session_state.station_df is None:
+        parsed = parse_query_params(user_input)
+        parsed_date = parsed["date"]
+        parsed_station = parsed["station"] or station_name.strip()
+
+        if parsed_date:
+            with st.spinner(f"Fetching data for station {parsed_station} on {parsed_date} …"):
+                fetched = fetch_data(parsed_date)
+                df = extract_station_data(parsed_station, fetched)
+                obs_df = fetch_observed_data(parsed_station, parsed_date)
+                st.session_state.fetched_data = fetched
+                st.session_state.station_df = df
+                st.session_state.observed_df = obs_df
+                st.session_state.last_station = parsed_station
+                active_station = parsed_station
+                active_date_str = parsed_date
+
     if st.session_state.station_df is None:
         reply = (
-            "⚠️ No data loaded yet. Please select a **date** and **station** in the "
-            "sidebar and click **Fetch Data** before asking questions."
+            "⚠️ No data loaded. Please include a **date** and **station** in your message "
+            "(e.g. *\"Show skill for station 8638610 on 2026-01-25\"*), or use the sidebar "
+            "to set them and click **Fetch Data**."
         )
     else:
         with st.spinner("Generating response via Gemini …"):
             context = build_context(
                 st.session_state.station_df,
-                st.session_state.last_station,
-                date_str,
+                active_station,
+                active_date_str,
+                observed_df=st.session_state.observed_df,
             )
             past_messages = st.session_state.messages[:-1]
             reply = generate_response(user_input, context, past_messages)

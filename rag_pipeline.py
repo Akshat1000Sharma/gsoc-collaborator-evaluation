@@ -5,6 +5,7 @@ RAG pipeline: context builder + Gemini response generation via LangChain.
 
 import os
 import logging
+import numpy as np
 import pandas as pd
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.prompts import ChatPromptTemplate
@@ -16,22 +17,57 @@ logger = logging.getLogger(__name__)
 GEMINI_MODEL = "gemini-2.5-flash"
 
 
-def build_context(df: pd.DataFrame, station_name: str, date_str: str) -> str:
+def _compute_skill_metrics(
+    forecast_df: pd.DataFrame, observed_df: pd.DataFrame
+) -> dict | None:
+    """Align forecast & observed on nearest hour, compute skill metrics."""
+    try:
+        fc = forecast_df.copy()
+        ob = observed_df.copy()
+        fc["time"] = pd.to_datetime(fc["time"])
+        ob["time"] = pd.to_datetime(ob["time"])
+
+        fc["hour"] = fc["time"].dt.floor("h")
+        ob["hour"] = ob["time"].dt.floor("h")
+
+        fc_hourly = fc.groupby("hour")["value"].mean().reset_index()
+        ob_hourly = ob.groupby("hour")["value"].mean().reset_index()
+
+        merged = pd.merge(fc_hourly, ob_hourly, on="hour", suffixes=("_fc", "_ob"))
+        if merged.empty or len(merged) < 3:
+            return None
+
+        diff = merged["value_fc"] - merged["value_ob"]
+        rmse = float(np.sqrt((diff ** 2).mean()))
+        bias = float(diff.mean())
+        corr = float(merged["value_fc"].corr(merged["value_ob"]))
+        mae = float(diff.abs().mean())
+
+        return {
+            "n_matched_hours": len(merged),
+            "rmse": rmse,
+            "bias": bias,
+            "mae": mae,
+            "correlation": corr,
+        }
+    except Exception as e:
+        logger.warning(f"Skill metric computation failed: {e}")
+        return None
+
+
+def build_context(
+    df: pd.DataFrame,
+    station_name: str,
+    date_str: str,
+    observed_df: pd.DataFrame | None = None,
+) -> str:
     """
-    Convert a station DataFrame into a plain-text context block for the LLM.
-    Format:
-        Station: ABC
-        Date: 2026-01-25
-        Water levels (m):
-        00:00 → 1.20m
-        01:00 → 1.55m
-        ...
-    Also includes basic statistics.
+    Build a plain-text context block for the LLM containing forecast data,
+    and optionally observed data + pre-computed skill metrics.
     """
     if df is None or df.empty:
         return f"No data found for station '{station_name}' on {date_str}."
 
-    # Format date nicely
     try:
         date_fmt = pd.to_datetime(date_str, format="%Y%m%d").strftime("%Y-%m-%d")
     except Exception:
@@ -40,9 +76,9 @@ def build_context(df: pd.DataFrame, station_name: str, date_str: str) -> str:
     lines = [
         f"Station: {station_name}",
         f"Date: {date_fmt}",
-        f"Data source: NOAA STOFS-2D-Global",
+        f"Forecast source: NOAA STOFS-2D-Global (S3 bucket noaa-gestofs-pds)",
         "",
-        "Hourly Water Levels (meters above LMSL):",
+        "FORECAST Water Levels (meters above MSL):",
     ]
 
     for _, row in df.iterrows():
@@ -52,16 +88,52 @@ def build_context(df: pd.DataFrame, station_name: str, date_str: str) -> str:
             t = str(row["time"])
         lines.append(f"  {t} → {row['value']:.3f}m")
 
-    # Stats
     vals = df["value"]
     lines += [
         "",
-        "Summary Statistics:",
+        "Forecast Statistics:",
         f"  Min:  {vals.min():.3f}m",
         f"  Max:  {vals.max():.3f}m",
         f"  Mean: {vals.mean():.3f}m",
         f"  Range: {(vals.max() - vals.min()):.3f}m",
     ]
+
+    if observed_df is not None and not observed_df.empty:
+        lines += ["", "OBSERVED Water Levels (NOAA CO-OPS, meters above MSL):"]
+        ob_hourly = observed_df.copy()
+        ob_hourly["time"] = pd.to_datetime(ob_hourly["time"])
+        ob_hourly["hour"] = ob_hourly["time"].dt.floor("h")
+        ob_agg = ob_hourly.groupby("hour")["value"].mean()
+        for ts, v in ob_agg.items():
+            lines.append(f"  {ts.strftime('%H:%M')} → {v:.3f}m")
+
+        ob_vals = ob_hourly["value"]
+        lines += [
+            "",
+            "Observed Statistics:",
+            f"  Min:  {ob_vals.min():.3f}m",
+            f"  Max:  {ob_vals.max():.3f}m",
+            f"  Mean: {ob_vals.mean():.3f}m",
+            f"  Range: {(ob_vals.max() - ob_vals.min()):.3f}m",
+        ]
+
+        metrics = _compute_skill_metrics(df, observed_df)
+        if metrics:
+            lines += [
+                "",
+                "SKILL METRICS (Forecast vs Observed):",
+                f"  Matched hours: {metrics['n_matched_hours']}",
+                f"  RMSE:  {metrics['rmse']:.4f}m",
+                f"  Bias (forecast − observed): {metrics['bias']:+.4f}m",
+                f"  MAE:   {metrics['mae']:.4f}m",
+                f"  Correlation (r): {metrics['correlation']:.4f}",
+            ]
+    else:
+        lines += [
+            "",
+            "Observed data: Not available for this station/date "
+            "(NOAA CO-OPS API returned no data).",
+        ]
 
     return "\n".join(lines)
 
@@ -96,15 +168,23 @@ SYSTEM_PROMPT = (
     "storm surge and water level forecasts.\n\n"
     "You will receive:\n"
     "1. CHAT HISTORY — previous turns in this conversation (may be empty for a new chat).\n"
-    "2. DATA CONTEXT — station water-level data.\n"
+    "2. DATA CONTEXT — forecast data, and when available: observed data + pre-computed "
+    "skill metrics (RMSE, Bias, MAE, Correlation).\n"
     "3. CURRENT MESSAGE — the user's latest question that you must answer now.\n\n"
     "Rules:\n"
+    "- NEVER refuse to answer. Always provide the best analysis you can with the data given.\n"
     "- Answer ONLY the CURRENT MESSAGE. Use chat history for conversational continuity only.\n"
     "- If the current message is a greeting or general question unrelated to the data, "
     "respond naturally as a friendly assistant without analyzing the data.\n"
-    "- When the question is about the data, summarize clearly and concisely: "
-    "tidal pattern type (diurnal/semi-diurnal), peak/trough times and values, "
-    "overall trend, and any notable anomalies. Keep data answers under 150 words."
+    "- When the user asks about 'skill':\n"
+    "  * If SKILL METRICS are in the context, present and interpret them "
+    "(RMSE, Bias, MAE, Correlation). Explain what the numbers mean for forecast quality.\n"
+    "  * If observed data is not available, clearly state that observed data was not "
+    "available from NOAA CO-OPS for this station/date, then provide the best analysis "
+    "you can from the forecast data alone (tidal pattern, trends, peaks/troughs).\n"
+    "- For general data questions: summarize tidal pattern type (diurnal/semi-diurnal), "
+    "peak/trough times and values, overall trend, and any notable anomalies.\n"
+    "- Keep answers under 200 words."
 )
 
 

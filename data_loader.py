@@ -5,6 +5,7 @@ Falls back to mock data if real data is unavailable or NetCDF parsing fails.
 """
 
 import boto3
+import requests
 import pandas as pd
 import numpy as np
 import io
@@ -93,7 +94,11 @@ def parse_netcdf_station(raw_bytes: bytes, station_name: str) -> pd.DataFrame | 
                 times = ds.variables.get("time", ds.variables.get("Time"))
                 if times is not None:
                     time_vals = nc.num2date(times[:], times.units)
-                    df = pd.DataFrame({"time": list(time_vals), "value": list(data[:, 0])})
+                    time_vals = [
+                        datetime(t.year, t.month, t.day, t.hour, t.minute, t.second)
+                        for t in time_vals
+                    ]
+                    df = pd.DataFrame({"time": time_vals, "value": list(data[:, 0])})
                     return df
         ds.close()
     except Exception as e:
@@ -156,3 +161,58 @@ def extract_station_data(station_name: str, fetched: dict) -> pd.DataFrame:
     # Fallback: realistic mock data
     logger.info(f"Using mock data for station '{station_name}' on {date_str}.")
     return generate_mock_data(station_name, date_str)
+
+
+COOPS_API_URL = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter"
+
+
+def fetch_observed_data(station_id: str, date_str: str) -> pd.DataFrame | None:
+    """
+    Fetch observed water-level data from NOAA CO-OPS Tides & Currents API.
+    Returns DataFrame with columns [time, value] or None on failure.
+    """
+    params = {
+        "begin_date": date_str,
+        "end_date": date_str,
+        "station": station_id,
+        "product": "water_level",
+        "datum": "MSL",
+        "units": "metric",
+        "time_zone": "gmt",
+        "format": "json",
+        "application": "stofs_chatbot",
+    }
+    try:
+        resp = requests.get(COOPS_API_URL, params=params, timeout=15)
+        resp.raise_for_status()
+        payload = resp.json()
+
+        if "error" in payload:
+            logger.warning(f"CO-OPS API error: {payload['error'].get('message', payload['error'])}")
+            return None
+
+        records = payload.get("data", [])
+        if not records:
+            logger.warning(f"No observed data returned for station {station_id} on {date_str}.")
+            return None
+
+        rows = []
+        for r in records:
+            try:
+                rows.append({
+                    "time": datetime.strptime(r["t"], "%Y-%m-%d %H:%M"),
+                    "value": float(r["v"]),
+                })
+            except (KeyError, ValueError):
+                continue
+
+        if not rows:
+            return None
+
+        df = pd.DataFrame(rows)
+        logger.info(f"Fetched {len(df)} observed readings for station {station_id}.")
+        return df
+
+    except Exception as e:
+        logger.warning(f"Could not fetch observed data: {e}")
+        return None
