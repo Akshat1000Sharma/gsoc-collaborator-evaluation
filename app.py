@@ -324,6 +324,8 @@ if "observed_df" not in st.session_state:
     st.session_state.observed_df = None
 if "last_station" not in st.session_state:
     st.session_state.last_station = None
+if "last_date" not in st.session_state:
+    st.session_state.last_date = None
 
 # Main area
 st.markdown("# 🌊 STOFS-2D-Global Mini Chatbot")
@@ -346,6 +348,7 @@ if fetch_btn:
             st.session_state.station_df = df
             st.session_state.observed_df = obs_df
             st.session_state.last_station = station_name.strip()
+            st.session_state.last_date = date_str
 
         if fetched["data_available"]:
             st.success(
@@ -406,25 +409,42 @@ if user_input:
     append_message(username, "user", user_input)
 
     active_station = st.session_state.last_station
-    active_date_str = date_str
+    active_date_str = st.session_state.last_date or date_str
 
-    # Auto-fetch when no data is loaded but the message contains a date
-    if st.session_state.station_df is None:
-        parsed = parse_query_params(user_input)
-        parsed_date = parsed["date"]
-        parsed_station = parsed["station"] or station_name.strip()
+    # Auto-fetch: when no data is loaded, or user mentions a different date/station
+    parsed = parse_query_params(user_input)
+    parsed_date = parsed["date"]
+    parsed_station = parsed["station"]
 
-        if parsed_date:
-            with st.spinner(f"Fetching data for station {parsed_station} on {parsed_date} …"):
-                fetched = fetch_data(parsed_date)
-                df = extract_station_data(parsed_station, fetched)
-                obs_df = fetch_observed_data(parsed_station, parsed_date)
-                st.session_state.fetched_data = fetched
-                st.session_state.station_df = df
-                st.session_state.observed_df = obs_df
-                st.session_state.last_station = parsed_station
-                active_station = parsed_station
-                active_date_str = parsed_date
+    needs_fetch = False
+    target_date = active_date_str
+    target_station = active_station or station_name.strip()
+
+    if st.session_state.station_df is None and parsed_date:
+        needs_fetch = True
+        target_date = parsed_date
+        target_station = parsed_station or station_name.strip()
+    elif parsed_date and parsed_date != st.session_state.last_date:
+        needs_fetch = True
+        target_date = parsed_date
+        target_station = parsed_station or active_station or station_name.strip()
+    elif parsed_station and parsed_station != st.session_state.last_station:
+        needs_fetch = True
+        target_station = parsed_station
+        target_date = parsed_date or active_date_str
+
+    if needs_fetch:
+        with st.spinner(f"Fetching data for station {target_station} on {target_date} …"):
+            fetched = fetch_data(target_date)
+            df = extract_station_data(target_station, fetched)
+            obs_df = fetch_observed_data(target_station, target_date)
+            st.session_state.fetched_data = fetched
+            st.session_state.station_df = df
+            st.session_state.observed_df = obs_df
+            st.session_state.last_station = target_station
+            st.session_state.last_date = target_date
+            active_station = target_station
+            active_date_str = target_date
 
     if st.session_state.station_df is None:
         reply = (
