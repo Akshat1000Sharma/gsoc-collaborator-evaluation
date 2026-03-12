@@ -73,20 +73,23 @@ def build_context(
     except Exception:
         date_fmt = date_str
 
+    # Resample forecast to hourly so the LLM always compares at the same
+    # time resolution as the observed data (which is also hourly).
+    fc_hourly = df.copy()
+    fc_hourly["time"] = pd.to_datetime(fc_hourly["time"])
+    fc_hourly["hour"] = fc_hourly["time"].dt.floor("h")
+    fc_agg = fc_hourly.groupby("hour")["value"].mean()
+
     lines = [
         f"Station: {station_name}",
         f"Date: {date_fmt}",
         f"Forecast source: NOAA STOFS-2D-Global (S3 bucket noaa-gestofs-pds)",
         "",
-        "FORECAST Water Levels (meters above MSL):",
+        "FORECAST Water Levels — hourly mean (meters above MSL):",
     ]
 
-    for _, row in df.iterrows():
-        try:
-            t = pd.to_datetime(row["time"]).strftime("%H:%M")
-        except Exception:
-            t = str(row["time"])
-        lines.append(f"  {t} → {row['value']:.3f}m")
+    for ts, v in fc_agg.items():
+        lines.append(f"  {ts.strftime('%H:%M')} → {v:.3f}m")
 
     vals = df["value"]
     lines += [
@@ -99,7 +102,7 @@ def build_context(
     ]
 
     if observed_df is not None and not observed_df.empty:
-        lines += ["", "OBSERVED Water Levels (NOAA CO-OPS, meters above MSL):"]
+        lines += ["", "OBSERVED Water Levels — hourly mean (NOAA CO-OPS, meters above MSL):"]
         ob_hourly = observed_df.copy()
         ob_hourly["time"] = pd.to_datetime(ob_hourly["time"])
         ob_hourly["hour"] = ob_hourly["time"].dt.floor("h")

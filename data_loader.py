@@ -82,12 +82,44 @@ def fetch_station_file(date_str: str, keys: list[str]) -> bytes | None:
 
 def parse_netcdf_station(raw_bytes: bytes, station_name: str) -> pd.DataFrame | None:
     """
-    Attempt to parse a NetCDF file and extract station time-series.
+    Attempt to parse a NetCDF file and extract station time-series for the
+    requested station_name.  The STOFS-2D-Global output is a *global* file
+    containing thousands of stations; we must look up the correct index rather
+    than blindly using index 0.
     Returns DataFrame with columns [time, value] or None on failure.
     """
     try:
-        import netCDF4 as nc  
+        import netCDF4 as nc
         ds = nc.Dataset("in-memory", memory=raw_bytes)
+
+        # Resolve which column index belongs to station_name.
+        station_idx = None
+        for svar in ["station_name", "station", "station_id", "stationID"]:
+            if svar in ds.variables:
+                raw = ds.variables[svar][:]
+                # Character arrays have shape [n_stations, str_len]; string arrays are 1-D.
+                try:
+                    names = ["".join(row.astype(str)).strip() for row in raw]
+                except Exception:
+                    names = [str(v).strip() for v in raw]
+                for i, n in enumerate(names):
+                    if station_name in n or n in station_name:
+                        station_idx = i
+                        logger.info(
+                            f"Station '{station_name}' found at index {i} "
+                            f"(matched '{n}') in variable '{svar}'."
+                        )
+                        break
+                break  # stop after first station-identifier variable is found
+
+        if station_idx is None:
+            logger.warning(
+                f"Station '{station_name}' not found in NetCDF station list; "
+                "cannot extract data — falling back to mock."
+            )
+            ds.close()
+            return None
+
         for var in ["zeta", "water_surface_elevation", "elev", "wse"]:
             if var in ds.variables:
                 data = ds.variables[var][:]
@@ -98,7 +130,8 @@ def parse_netcdf_station(raw_bytes: bytes, station_name: str) -> pd.DataFrame | 
                         datetime(t.year, t.month, t.day, t.hour, t.minute, t.second)
                         for t in time_vals
                     ]
-                    df = pd.DataFrame({"time": time_vals, "value": list(data[:, 0])})
+                    df = pd.DataFrame({"time": time_vals, "value": list(data[:, station_idx])})
+                    ds.close()
                     return df
         ds.close()
     except Exception as e:
@@ -148,17 +181,28 @@ def extract_station_data(station_name: str, fetched: dict) -> pd.DataFrame:
     Extract a time-series DataFrame for a specific station.
     Tries real parsing first, falls back to mock data.
     Returns DataFrame with columns: [time, value].
+
+    The STOFS NetCDF file contains the full forecast horizon (up to ~8 days).
+    We filter to only the requested date so downstream consumers (chart,
+    context builder, skill metrics) all operate on matching single-day data.
     """
     date_str = fetched["date"]
 
-    # Attempt real parsing if bytes are available
     if fetched.get("raw_bytes"):
         df = parse_netcdf_station(fetched["raw_bytes"], station_name)
         if df is not None and not df.empty:
-            logger.info("Using real NetCDF data.")
-            return df
+            df["time"] = pd.to_datetime(df["time"])
+            target_date = pd.to_datetime(date_str, format="%Y%m%d").date()
+            df = df[df["time"].dt.date == target_date]
+            if not df.empty:
+                logger.info(
+                    f"Using real NetCDF data: {len(df)} rows for {target_date}."
+                )
+                return df
+            logger.warning(
+                f"NetCDF had no data for {target_date} after date filtering."
+            )
 
-    # Fallback: realistic mock data
     logger.info(f"Using mock data for station '{station_name}' on {date_str}.")
     return generate_mock_data(station_name, date_str)
 
